@@ -11,7 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export const SERVER_ROOT = path.resolve(__dirname, '..');
 export const SERVICE_NAME = 'not-forgotten-memory-service';
-export const SERVICE_VERSION = '0.4.2';
+export const SERVICE_VERSION = '0.4.3';
 export const SCHEMA_VERSION = 1;
 export const PLANNER_VERSION = 'planner-v1';
 export const EXTRACTOR_VERSION = 'rule-extractor-v1';

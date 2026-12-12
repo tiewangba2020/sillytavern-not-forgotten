@@ -31,7 +31,7 @@ export const info = {
     description: '在 SillyTavern 进程内提供记忆管理与上下文压缩（无需独立窗口、端口与配对）。',
 };
 
-export const PLUGIN_VERSION = '0.4.2';
+export const PLUGIN_VERSION = '0.4.3';
 
 /** @type {{ serverRoot: string, dataSubdir: string, storeKind: string, logLevel: string, seedSettings: object } | null} */
 let settings = null;
@@ -136,7 +136,11 @@ function readPluginConfig() {
         //   shadowMode   —— 'first-n' 对应「前 N 轮只记不注入」的既有设计
         seedSettings: { autoManage: true, shadowMode: 'first-n', shadowTurns: 20 },
     };
-    const file = path.join(__dirname, 'config.json');
+    const candidates = [
+        path.join(__dirname, 'config.json'),
+        path.resolve(__dirname, '..', '..', 'config.json'),
+    ];
+    const file = candidates.find((p) => fs.existsSync(p)) ?? candidates[0];
     try {
         const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
         return { ...defaults, ...parsed, seedSettings: { ...defaults.seedSettings, ...(parsed.seedSettings ?? {}) } };
@@ -223,23 +227,49 @@ function serviceFor(req) {
 }
 
 /**
- * 插件自更新检查：插件目录是 git 仓库时，fetch 远端并尝试快进更新。
+ * 解析包含 `.git` 的插件仓库根目录。
+ * 兼容两种布局：
+ *   1) 扁平 git 目录：<pluginDir>/.git
+ *   2) 整仓 `git clone <仓库> plugins/not-forgotten`（入口在 st-plugin/not-forgotten/index.mjs）：
+ *      <pluginDir>/../../.git
+ * @param {string} [pluginDir]
+ * @returns {string | null}
+ */
+export function resolveGitRoot(pluginDir = __dirname) {
+    const candidates = [
+        pluginDir,
+        path.resolve(pluginDir, '..', '..'),
+    ];
+    for (const dir of candidates) {
+        if (fs.existsSync(path.join(dir, '.git'))) return dir;
+    }
+    return null;
+}
+
+/**
+ * 插件自更新检查：插件所在目录（或其整仓根目录）是 git 仓库时，fetch 远端并尝试快进更新。
  *
  * 背景：ST 的 enableServerPluginsAutoUpdate 默认关闭，且 pull 在历史分叉时静默失败——
  * 用户「重启了但没更新」。这里自己负责：fetch → 比较 → `merge --ff-only`（不需要 git 身份）；
- * 能快进则更新完成（提示重启生效）；分叉则只提醒，诊断接口给出手动修复命令。
- * 任何 git 失败都静默降级，不影响服务加载。
+ * 能快进则更新完成并同步浏览器扩展（提示重启生效）；分叉则只提醒，诊断接口给出手动修复命令。
+ * 仅在本地处于 `main` 分支时自动快进，避免误改开发分支；任何 git 失败都静默降级，不影响服务加载。
  *
  * 网络受限环境（直连 GitHub 超时）：在插件 config.json 配 `"updateMirror"` 指向加速镜像
  * （如 `https://ghfast.top/https://github.com/OWNER/REPO`），fetch 走镜像的 FETCH_HEAD，
  * 不修改用户 remote。镜像也失败时给出明确提示。
- * @param {{ pluginDir?: string, updateMirror?: string, log?: Function }} [opts]
+ * @param {{ pluginDir?: string, updateMirror?: string, log?: Function, syncExtension?: boolean }} [opts]
  */
-export async function checkPluginUpdate({ pluginDir = __dirname, updateMirror = '', log = (m) => console.log(`[AI还没忘] ${m}`) } = {}) {
-    if (!fs.existsSync(path.join(pluginDir, '.git'))) return { available: false, reason: '非 git 安装' };
+export async function checkPluginUpdate({
+    pluginDir = __dirname,
+    updateMirror = '',
+    log = (m) => console.log(`[AI还没忘] ${m}`),
+    syncExtension = true,
+} = {}) {
+    const gitRoot = resolveGitRoot(pluginDir);
+    if (!gitRoot) return { available: false, reason: '非 git 安装' };
     const git = (args, opts = {}) => {
         try {
-            return execFileSync('git', args, { cwd: pluginDir, timeout: 45000, encoding: 'utf8', ...opts }).trim();
+            return execFileSync('git', args, { cwd: gitRoot, timeout: 45000, encoding: 'utf8', ...opts }).trim();
         } catch (err) {
             const firstLine = String(err.message ?? 'git failed').split('\n')[0];
             const e = new Error(firstLine);
@@ -247,6 +277,15 @@ export async function checkPluginUpdate({ pluginDir = __dirname, updateMirror = 
             throw e;
         }
     };
+    try {
+        const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']);
+        if (branch !== 'main') {
+            return { available: false, reason: `当前在分支 ${branch}，跳过自动更新`, gitRoot };
+        }
+    } catch (err) {
+        if (!err.gitFailed) throw err;
+        return { available: false, reason: `读取分支失败：${err.message}`, gitRoot };
+    }
     // fetch 目标：镜像 URL 优先（FETCH_HEAD），否则 origin/main
     const fetchArgs = updateMirror ? [updateMirror, 'main'] : ['origin', 'main'];
     const remoteRef = updateMirror ? 'FETCH_HEAD' : 'origin/main';
@@ -254,22 +293,25 @@ export async function checkPluginUpdate({ pluginDir = __dirname, updateMirror = 
         git(['fetch', ...fetchArgs]);
         const local = git(['rev-parse', 'HEAD']);
         const remote = git(['rev-parse', remoteRef]);
-        if (local === remote) return { available: false, reason: '已是最新' };
+        if (local === remote) return { available: false, reason: '已是最新', gitRoot };
         let updated = false;
         try {
             git(['merge', '--ff-only', remoteRef]);
             updated = true;
+            if (syncExtension) {
+                syncExtensionToPublic({ pluginDir, log });
+            }
             const via = updateMirror ? '（镜像）' : '';
             log(`检测到新版本，已自动快进更新${via}（${local.slice(0, 7)} → ${remote.slice(0, 7)}）。重启 SillyTavern 后生效。`);
         } catch {
             log(`检测到远端有新版本，但本地历史已分叉，无法自动更新。`);
-            log(`手动修复：在 ${pluginDir} 执行 git fetch ${updateMirror || 'origin'} ${updateMirror ? 'main' : 'origin/main:main'} && git reset --hard ${remoteRef}，然后重启酒馆。`);
+            log(`手动修复：在 ${gitRoot} 执行 git fetch ${updateMirror || 'origin'} ${updateMirror ? 'main' : 'origin/main:main'} && git reset --hard ${remoteRef}，然后重启酒馆。`);
         }
-        return { available: true, updated, via: updateMirror ? 'mirror' : 'origin', local: local.slice(0, 7), remote: remote.slice(0, 7) };
+        return { available: true, updated, via: updateMirror ? 'mirror' : 'origin', gitRoot, local: local.slice(0, 7), remote: remote.slice(0, 7) };
     } catch (err) {
         if (!err.gitFailed) throw err;
         const hint = updateMirror ? '' : '（网络受限时可在插件 config.json 配置 "updateMirror" 指向 GitHub 加速镜像）';
-        return { available: false, reason: `更新检查失败：${err.message}${hint}` };
+        return { available: false, reason: `更新检查失败：${err.message}${hint}`, gitRoot };
     }
 }
 

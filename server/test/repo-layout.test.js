@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -172,3 +173,108 @@ test('一条 git clone 装全前后端：init 时自动把浏览器扩展同步�
         fs.rmSync(tmp, { recursive: true, force: true });
     }
 });
+
+test('整仓 clone 自更新：入口在 st-plugin/not-forgotten 时能找到仓库根 .git 并自动快进 main', async () => {
+    const entryPath = path.join(ROOT, 'st-plugin', 'not-forgotten', 'index.mjs');
+    const mod = await import(pathToFileURL(entryPath).href);
+
+    // 1) 当前仓库：从 st-plugin/not-forgotten 应定位到仓库根目录
+    assert.equal(path.resolve(mod.resolveGitRoot(path.join(ROOT, 'st-plugin', 'not-forgotten'))), path.resolve(ROOT));
+    // 非 git 临时目录应返回 null
+    const plain = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-nogit-'));
+    try {
+        assert.equal(mod.resolveGitRoot(plain), null);
+    } finally {
+        fs.rmSync(plain, { recursive: true, force: true });
+    }
+
+    // 2) 真实本地 git 仓（bare remote + 整仓 clone）：验证 checkPluginUpdate 自动快进与非 main 分支保护
+    const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'dcm-autoupdate-'));
+    const runGit = (cwd, args) => execFileSync('git', args, {
+        cwd,
+        encoding: 'utf8',
+        env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'test',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'test',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+        },
+    }).trim();
+
+    try {
+        const bareDir = path.join(sandbox, 'remote.git');
+        const workDir = path.join(sandbox, 'upstream-work');
+        const cloneDir = path.join(sandbox, 'plugins-not-forgotten');
+        fs.mkdirSync(bareDir, { recursive: true });
+        runGit(bareDir, ['init', '--bare', '-b', 'main']);
+
+        fs.mkdirSync(path.join(workDir, 'st-plugin', 'not-forgotten'), { recursive: true });
+        runGit(workDir, ['init', '-b', 'main']);
+        fs.writeFileSync(path.join(workDir, 'st-plugin', 'not-forgotten', 'index.mjs'), '// v1\n');
+        runGit(workDir, ['add', '.']);
+        runGit(workDir, ['commit', '-m', 'init v1']);
+        runGit(workDir, ['remote', 'add', 'origin', bareDir]);
+        runGit(workDir, ['push', '-u', 'origin', 'main']);
+
+        // 模拟用户整仓 clone 到 plugins/not-forgotten
+        runGit(sandbox, ['clone', '-b', 'main', bareDir, cloneDir]);
+        const pluginSubdir = path.join(cloneDir, 'st-plugin', 'not-forgotten');
+        assert.equal(path.resolve(mod.resolveGitRoot(pluginSubdir)), path.resolve(cloneDir));
+
+        // 远端推送一个新版本 v2
+        fs.writeFileSync(path.join(workDir, 'st-plugin', 'not-forgotten', 'index.mjs'), '// v2\n');
+        runGit(workDir, ['add', '.']);
+        runGit(workDir, ['commit', '-m', 'release v2']);
+        runGit(workDir, ['push', 'origin', 'main']);
+        const remoteHead = runGit(workDir, ['rev-parse', 'HEAD']);
+
+        // 从子目录 pluginDir 调用 checkPluginUpdate -> 自动定位到整仓根并快进到 v2
+        const logs = [];
+        const res = await mod.checkPluginUpdate({
+            pluginDir: pluginSubdir,
+            log: (m) => logs.push(m),
+            syncExtension: false,
+        });
+        assert.equal(res.available, true);
+        assert.equal(res.updated, true);
+        assert.equal(runGit(cloneDir, ['rev-parse', 'HEAD']), remoteHead);
+        assert.equal(fs.readFileSync(path.join(pluginSubdir, 'index.mjs'), 'utf8').trim(), '// v2');
+
+        // 切到非 main 分支时必须安全跳过，不改动分支
+        runGit(cloneDir, ['checkout', '-b', 'dev-branch']);
+        const skipped = await mod.checkPluginUpdate({
+            pluginDir: pluginSubdir,
+            log: () => {},
+            syncExtension: false,
+        });
+        assert.equal(skipped.available, false);
+        assert.match(skipped.reason, /dev-branch/);
+    } finally {
+        fs.rmSync(sandbox, { recursive: true, force: true });
+    }
+});
+
+test('前后端与插件版本号全仓一致（避免样式缓存击穿失效）', async () => {
+    const rootPkg = readJson(path.join(ROOT, 'package.json')).version;
+    const rootManifest = readJson(path.join(ROOT, 'manifest.json')).version;
+    const extManifest = readJson(path.join(EXT_DIR, 'manifest.json')).version;
+    const pluginPkg = readJson(path.join(ROOT, 'st-plugin', 'not-forgotten', 'package.json')).version;
+    const extEntry = fs.readFileSync(path.join(EXT_DIR, 'index.js'), 'utf8');
+    const extVer = extEntry.match(/const EXT_VERSION = '([^']+)'/)?.[1];
+    const configMod = await import(pathToFileURL(path.join(ROOT, 'server', 'src', 'config.js')).href);
+    const pluginMod = await import(pathToFileURL(path.join(ROOT, 'st-plugin', 'not-forgotten', 'index.mjs')).href);
+
+    const versions = {
+        rootPkg,
+        rootManifest,
+        extManifest,
+        pluginPkg,
+        extVer,
+        serviceVersion: configMod.SERVICE_VERSION,
+        pluginVersion: pluginMod.PLUGIN_VERSION,
+    };
+    const unique = new Set(Object.values(versions));
+    assert.equal(unique.size, 1, `全仓版本号必须一致，当前存在差异：${JSON.stringify(versions)}`);
+});
+
