@@ -284,6 +284,25 @@
 
 .dcm-memory-list { display: flex; flex-direction: column; gap: 8px; }
 
+/* 已失效（回收站）顶部清空栏：仅在切换到回收站筛选时出现 */
+.dcm-recycle-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    border: 1px dashed var(--SmartThemeBorderColor, #666);
+    border-radius: 8px;
+    background: var(--SmartThemeBlurTintColor, rgba(0, 0, 0, 0.08));
+}
+.dcm-recycle-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
 .dcm-memory-card {
     display: flex;
     flex-direction: column;

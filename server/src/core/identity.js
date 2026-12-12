@@ -94,6 +94,7 @@ export class IdentityResolver {
                 contentHash,
                 floorIndex: msg.floorIndex ?? null,
                 variantId: msg.swipeId ?? null,
+                deleted: false,
                 createdAt: new Date().toISOString(),
                 updatedAt: new Date().toISOString(),
             };
@@ -110,11 +111,18 @@ export class IdentityResolver {
             };
         }
 
-        const edited = existing.contentHash !== contentHash;
+        const wasDeleted = Boolean(existing.deleted);
+        const variantChanged = msg.swipeId !== undefined
+            && msg.swipeId !== null
+            && existing.variantId !== null
+            && existing.variantId !== undefined
+            && String(existing.variantId) !== String(msg.swipeId);
+        const edited = wasDeleted || existing.contentHash !== contentHash || variantChanged;
         const patch = {
             updatedAt: new Date().toISOString(),
             floorIndex: msg.floorIndex ?? existing.floorIndex,
             variantId: msg.swipeId ?? existing.variantId,
+            deleted: false,
         };
         if (edited) {
             patch.contentHash = contentHash;
@@ -140,6 +148,28 @@ export class IdentityResolver {
 
     get(messageId) {
         return this.data.get('message_identity', messageId);
+    }
+
+    /** 将指定消息标记为已删除并递增 revision，同步更新自然键缓存。 */
+    markDeleted(messageId) {
+        const existing = this.get(messageId);
+        if (!existing) return null;
+        const updated = this.data.update('message_identity', existing.id, {
+            deleted: true,
+            revision: (existing.revision ?? 1) + 1,
+            updatedAt: new Date().toISOString(),
+        });
+        if (updated?.naturalKey) this.byNaturalKey.set(updated.naturalKey, updated);
+        return updated;
+    }
+
+    /** 物理清理已删除消息身份时同步清理内存缓存。 */
+    forgetCache(messageId) {
+        for (const [key, rec] of this.byNaturalKey.entries()) {
+            if (rec?.messageId === messageId || rec?.id === messageId) {
+                this.byNaturalKey.delete(key);
+            }
+        }
     }
 
     byChat(chatId, branchId = null) {

@@ -16,6 +16,7 @@
 import { extension_settings, getContext } from '/scripts/extensions.js';
 import { BridgeClient, BridgeError, DEFAULT_DIRECT_BASE, BRIDGE_PROXY_BASE, PLUGIN_PREFIX } from './bridge.js';
 import { currentCharacter, resolveChatId, resolveBranchId } from './scope-id.js';
+import { mapMessages, selectCommittedMessages, mergeIngestOptions } from './ingest-policy.js';
 import {
     buildMainPanel, buildMemoryCenter, buildMemoryCenterBody, renderStatus, renderRoundSummary,
     memoryCard, toast, el, emptyState, drawer, sectionTitle, kvRow, rawJson,
@@ -62,6 +63,7 @@ const state = {
     lastPlan: null,
     lastStatus: { label: '未连接', reason: '尚未连接本地服务' },
     ingestTimer: null,
+    pendingIngestOpts: null,
     pollTimer: null,
     sseClose: null,
     ui: null,
@@ -420,38 +422,37 @@ async function reportProbe(force = false) {
 // 消息摄取
 // ============================================================
 
-function mapMessages(chat) {
-    return (chat ?? []).map((m, i) => ({
-        floorIndex: i,
-        name: m.name ?? '',
-        isUser: Boolean(m.is_user),
-        isSystem: Boolean(m.is_system),
-        content: String(m.mes ?? ''),
-        sendDate: m.send_date ?? null,
-        swipeId: m.swipe_id ?? null,
-    }));
-}
-
-async function ingestNow({ full = false, deleted = null, silent = true } = {}) {
+async function ingestNow({ full = false, includeTail = false, deleted = null, silent = true } = {}) {
     if (!state.connected) return null;
     const ctx = getContext();
-    if (!ctx.chat?.length && !deleted) return null;
+    const chat = ctx.chat ?? [];
+    // 非全量同步且无消息无显式删除时跳过；全量同步允许 chat 为空（例如用户删光所有消息）
+    if (!full && !chat.length && !deleted?.length) return null;
     const chatId = resolveChatId(ctx);
     if (!chatId) return null; // 上下文未就绪：不落无法归属的孤儿副本
     const branchId = resolveBranchId(ctx);
-    const chat = ctx.chat ?? [];
-    const tail = full ? chat : chat.slice(-12);
-    const baseIndex = full ? 0 : Math.max(0, chat.length - 12);
-    const messages = mapMessages(tail).map((m, i) => ({ ...m, floorIndex: baseIndex + i }));
+    const { messages, chatLength, fullSync } = selectCommittedMessages(chat, { full, includeTail });
+    // 增量模式下若窗口为空（例如首楼就是刚生成的 AI 尾楼）且无删除信息，无需发空请求
+    if (!fullSync && !messages.length && !deleted?.length && chat.length > 0 && chatLength === 0) {
+        return null;
+    }
     try {
-        return await bridge.ingest({
+        const res = await bridge.ingest({
             chatId,
             branchId,
             scope: scopeFor(chatId, branchId),
             messages,
-            fullSync: full,
+            chatLength,
+            fullSync,
             deleted: deleted ?? undefined,
         });
+        if (res?.reconciled?.invalidatedCount > 0) {
+            toast(
+                `已自动整理 ${res.reconciled.invalidatedCount} 条已删除/重生成消息的旧记忆，可在「记忆列表 → 已失效（回收站）」找回或清空`,
+                'info',
+            );
+        }
+        return res;
     } catch (err) {
         if (!silent) toast(`记忆同步失败：${err.message}`, 'warn');
         console.warn('[AI还没忘] ingest 失败', err);
@@ -460,10 +461,13 @@ async function ingestNow({ full = false, deleted = null, silent = true } = {}) {
 }
 
 function scheduleIngest(opts = {}) {
+    state.pendingIngestOpts = mergeIngestOptions(state.pendingIngestOpts, opts);
     if (state.ingestTimer) clearTimeout(state.ingestTimer);
     state.ingestTimer = setTimeout(() => {
+        const merged = state.pendingIngestOpts ?? {};
         state.ingestTimer = null;
-        ingestNow(opts).catch(() => {});
+        state.pendingIngestOpts = null;
+        ingestNow(merged).catch(() => {});
     }, 600);
 }
 
@@ -701,7 +705,8 @@ function wireEvents() {
         scheduleIngest({ full: true });
     });
     on('MESSAGE_SENT', 'message_sent', () => scheduleIngest({ full: false }));
-    on('MESSAGE_RECEIVED', 'message_received', () => scheduleIngest({ full: false }));
+    // MESSAGE_RECEIVED 不再抢先摄取尾楼 AI 草稿：用户可能正在审阅、Regenerate、Swipe 或删除；
+    // 待用户发下一条消息（MESSAGE_SENT / 发送前拦截器）再随已定稿前缀一起入库抽取。
     on('MESSAGE_EDITED', 'message_edited', () => scheduleIngest({ full: false }));
     on('MESSAGE_SWIPED', 'message_swiped', () => scheduleIngest({ full: false }));
     on('MESSAGE_DELETED', 'message_deleted', () => scheduleIngest({ full: true }));
@@ -776,9 +781,10 @@ async function renderMemoryList(pane) {
     const filterRow = el('div', { class: 'dcm-filter-row' });
     const search = el('input', { class: 'text_pole', placeholder: '搜索记忆内容…' });
     const statusSel = el('select', {}, [
-        el('option', { value: '' }, ['全部状态']),
+        el('option', { value: '' }, ['全部有效记忆']),
         ...['candidate', 'observed', 'confirmed', 'active', 'conflict', 'superseded', 'expired', 'archived']
             .map((s) => el('option', { value: s }, [s])),
+        el('option', { value: '__invalidated__' }, ['已失效（回收站）']),
     ]);
     const scopeSel = el('select', {}, [
         el('option', { value: scope }, ['本聊天']),
@@ -804,20 +810,28 @@ async function renderMemoryList(pane) {
         listBox.append(el('div', { class: 'dcm-entry-sub', text: '加载中……' }));
         try {
             const days = Number(timeSel.value || 0);
+            const inRecycleBin = statusSel.value === '__invalidated__';
             const result = await bridge.memories({
                 scope: scopeSel.value || undefined,
-                status: statusSel.value || undefined,
+                status: inRecycleBin ? undefined : (statusSel.value || undefined),
                 kind: kindSel.value || undefined,
                 createdAfter: days ? new Date(Date.now() - days * 86400000).toISOString() : undefined,
                 floorFrom: floorFrom.value === '' ? undefined : Number(floorFrom.value),
                 floorTo: floorTo.value === '' ? undefined : Number(floorTo.value),
                 speaker: speakerInput.value.trim() || undefined,
                 search: search.value || undefined,
-                includeInvalidated: '1',
+                onlyInvalidated: inRecycleBin ? '1' : undefined,
                 limit: 300,
             });
             listBox.innerHTML = '';
             if (!result.items?.length) {
+                if (inRecycleBin) {
+                    listBox.append(el('div', {
+                        class: 'dcm-entry-sub',
+                        text: '回收站为空。已删除或重生成消息对应的旧记忆会暂时保留在这里，30 天后自动清理。',
+                    }));
+                    return;
+                }
                 if (result.total > 0) {
                     // 库里其实有记忆，只是被筛选条件挡掉了
                     listBox.append(emptyState(
@@ -840,7 +854,7 @@ async function renderMemoryList(pane) {
                     listBox.append(emptyState(
                         '已开启「自动管理」，这个聊天还没有产生记忆。继续对话几轮，系统会自动抽取事实与章节摘要；也可以手动新增一条。',
                         '手动添加记忆',
-                        () => openAddDialog(reload),
+                        () => openAddDialog(reload, filterRow),
                     ));
                 } else {
                     listBox.append(emptyState(
@@ -854,7 +868,42 @@ async function renderMemoryList(pane) {
                 }
                 return;
             }
-            listBox.append(el('div', { class: 'dcm-entry-sub', text: `共 ${result.total} 条` }));
+            if (inRecycleBin) {
+                const bar = el('div', { class: 'dcm-recycle-bar' });
+                const info = el('span', {
+                    class: 'dcm-entry-sub',
+                    text: `回收站共 ${result.total} 条已失效记忆（不占检索索引，30 天后自动清理）`,
+                });
+                const clearBtn = el('button', { class: 'menu_button dcm-danger', text: '清空全部' });
+                clearBtn.addEventListener('click', () => {
+                    if (bar.querySelector('.dcm-recycle-confirm')) return;
+                    clearBtn.style.display = 'none';
+                    const confirmRow = el('span', { class: 'dcm-recycle-confirm' }, [
+                        el('span', { class: 'dcm-entry-sub', text: '彻底释放这些已失效记录？' }),
+                        el('button', { class: 'menu_button dcm-danger', text: '确认清空' }),
+                        el('button', { class: 'menu_button', text: '取消' }),
+                    ]);
+                    const [, okBtn, cancelBtn] = confirmRow.children;
+                    cancelBtn.addEventListener('click', () => {
+                        confirmRow.remove();
+                        clearBtn.style.display = '';
+                    });
+                    okBtn.addEventListener('click', async () => {
+                        try {
+                            const r = await bridge.purgeInvalidated({ scope: scopeSel.value || null });
+                            toast(`已清空 ${r.purgedMemories ?? 0} 条已失效记忆`, 'success');
+                            reload();
+                        } catch (err) {
+                            toast(`清空失败：${err.message}`, 'error');
+                        }
+                    });
+                    bar.append(confirmRow);
+                });
+                bar.append(info, clearBtn);
+                listBox.append(bar);
+            } else {
+                listBox.append(el('div', { class: 'dcm-entry-sub', text: `共 ${result.total} 条` }));
+            }
             for (const record of result.items) {
                 listBox.append(memoryCard(record, memoryHandlers(reload)));
             }

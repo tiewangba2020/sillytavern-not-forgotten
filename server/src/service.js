@@ -106,6 +106,12 @@ export class Service {
 
         service.#registerTasks();
         service.tasks.start();
+        // 启动时清理超过保留期的已失效记忆与孤儿删除消息，释放内存与磁盘
+        service.purgeExpiredInvalidated();
+        service.retentionTimer = setInterval(() => {
+            try { service.purgeExpiredInvalidated(); } catch { /* 定时清理异常不影响主流程 */ }
+        }, 6 * 3600 * 1000);
+        service.retentionTimer.unref?.();
         return service;
     }
 
@@ -169,9 +175,51 @@ export class Service {
         const branchId = input.branchId ?? 'main';
         const scope = input.scope ?? `chat:${chatId}`;
 
+        // 来源消息发生删除或变更时，立即取消仍在队列中/执行中的对应抽取任务，防止迟到写入复活废记忆
+        const changedIds = [
+            ...(result.deletedMessageIds ?? []),
+            ...(result.editedMessageIds ?? []),
+        ];
+        if (changedIds.length) {
+            this.tasks.cancelByMessageIds(scope, changedIds, '来源消息已变更或删除');
+        }
+
+        // 首次升级存量自动对账：每个聊天分支在首次全量同步时静默核对一次，
+        // 仅软下线「原消息已不存在或已被新版 edit/swipe 替代」的旧版自动记忆（豁免用户锁定/编辑/手动/导入/恢复/锚点）
+        if (input.fullSync) {
+            const reconcileKey = `reconciledV1:${chatId}:${branchId}`;
+            if (!this.data.metaGet(reconcileKey, null)) {
+                const dry = this.events.reconcileDerived({ chatId, branchId, scope, dryRun: true });
+                let snapshotId = null;
+                let invalidatedCount = 0;
+                if (dry.staleIds.length > 0) {
+                    try {
+                        const snap = this.snapshots.capture({
+                            plan: {},
+                            scope,
+                            chatId,
+                            branchId,
+                            label: '升级自动整理前',
+                            auto: true,
+                        });
+                        snapshotId = snap?.id ?? null;
+                    } catch { /* 快照异常不阻断对账 */ }
+                    const applied = this.events.reconcileDerived({ chatId, branchId, scope, dryRun: false });
+                    invalidatedCount = applied.invalidatedCount;
+                    result.invalidated.memoryIds.push(...applied.staleIds);
+                }
+                this.data.metaSet(reconcileKey, new Date().toISOString());
+                if (invalidatedCount > 0) {
+                    result.reconciled = { invalidatedCount, snapshotId };
+                    this.logger?.info?.('service.reconciled_legacy', { chatId, branchId, scope, invalidatedCount, snapshotId });
+                }
+            }
+        }
+
         if (this.config.autoManage && (result.created || result.edited)) {
+            const deletedSet = new Set(result.deletedMessageIds ?? []);
             const messageIds = result.events
-                .filter((e) => e.kind === 'append' || e.kind === 'edit')
+                .filter((e) => (e.kind === 'append' || e.kind === 'edit') && !deletedSet.has(e.messageId))
                 .map((e) => e.messageId);
             if (messageIds.length) {
                 this.tasks.enqueue({
@@ -190,7 +238,11 @@ export class Service {
             this.bus.emit('invalidation', result.invalidated);
         }
         this.bus.emit('ingest', {
-            chatId, created: result.created, edited: result.edited, deleted: result.deleted,
+            chatId,
+            created: result.created,
+            edited: result.edited,
+            deleted: result.deleted,
+            reconciled: result.reconciled ?? null,
         });
         return result;
     }
@@ -211,6 +263,7 @@ export class Service {
                 messages.push({
                     messageId,
                     content: text,
+                    revision: identity.revision ?? 1,
                     isUser: latest?.isUser ?? false,
                     isSystem: latest?.isSystem ?? false,
                     role: latest?.role ?? 'assistant',
@@ -231,6 +284,10 @@ export class Service {
 
             for (const cand of candidates) {
                 ctx.throwIfCancelled();
+                // 写入前再核对一次来源是否仍存活，避免执行期间来源被删的竞态
+                const liveSourceIds = (cand.sourceMessageIds ?? []).filter((id) => this.events.latestText(id) !== null);
+                if ((cand.sourceMessageIds ?? []).length && !liveSourceIds.length) continue;
+
                 const existing = this.data.query('memory_records', (r) => (
                     r.scope === scope
                     && !r.invalidated
@@ -238,10 +295,18 @@ export class Service {
                 ));
                 const conflictHits = detectConflicts(cand, existing);
                 const status = this.#initialStatus(cand, shadow);
-                const origins = (cand.sourceMessageIds ?? []).map((id) => byMessageId.get(id)).filter(Boolean);
+                const origins = liveSourceIds.map((id) => byMessageId.get(id)).filter(Boolean);
                 const floors = origins.map((m) => m.floorIndex).filter((v) => Number.isFinite(v));
+                const sourceRevisions = {};
+                let maxSrcRevision = 0;
+                for (const m of origins) {
+                    const rev = m.revision ?? 1;
+                    sourceRevisions[m.messageId] = rev;
+                    if (rev > maxSrcRevision) maxSrcRevision = rev;
+                }
                 const { record, blocked } = this.memories.create({
                     ...cand,
+                    sourceMessageIds: liveSourceIds,
                     scope,
                     chatId,
                     branchId,
@@ -249,7 +314,8 @@ export class Service {
                     floorStart: floors.length ? Math.min(...floors) : null,
                     floorEnd: floors.length ? Math.max(...floors) : null,
                     speakers: [...new Set(origins.map((m) => m.speakerName).filter(Boolean))],
-                    sourceRevision: ctx.task.version?.branchHead ?? null,
+                    sourceRevision: maxSrcRevision || null,
+                    sourceRevisions: Object.keys(sourceRevisions).length ? sourceRevisions : null,
                 }, { origin: 'auto' });
                 if (blocked) continue;
                 created += 1;
@@ -297,6 +363,13 @@ export class Service {
             const summarySpeakers = [...new Set(msgs
                 .map((m) => this.events.latestEventFor(m.messageId)?.speakerName)
                 .filter(Boolean))];
+            const summaryRevisions = {};
+            let maxSummaryRev = 0;
+            for (const id of summary.sourceMessageIds ?? []) {
+                const rev = this.identities.get(id)?.revision ?? 1;
+                summaryRevisions[id] = rev;
+                if (rev > maxSummaryRev) maxSummaryRev = rev;
+            }
             const { record } = this.memories.create({
                 kind: 'summary_chapter',
                 scope,
@@ -305,6 +378,8 @@ export class Service {
                 content: summary.text,
                 structured: { chapterKey, floorStart },
                 sourceMessageIds: summary.sourceMessageIds,
+                sourceRevision: maxSummaryRev || null,
+                sourceRevisions: Object.keys(summaryRevisions).length ? summaryRevisions : null,
                 floorStart: Number.isFinite(floorStart) ? floorStart : (summaryFloors.length ? Math.min(...summaryFloors) : null),
                 floorEnd: summaryFloors.length ? Math.max(...summaryFloors) : (Number.isFinite(floorStart) ? floorStart : null),
                 speakers: summarySpeakers,
@@ -397,6 +472,29 @@ export class Service {
 
     rebuildIndex() {
         return this.data.rebuildIndex();
+    }
+
+    /** 物理清空已失效记忆（回收站清空或按保留期清理）。 */
+    purgeInvalidated({ scope = null, olderThanDays = null, now = new Date() } = {}) {
+        const result = this.memories.purgeInvalidated({
+            scope,
+            olderThanDays,
+            now,
+            identities: this.identities,
+        });
+        if (result.purgedMemories || result.purgedEvents || result.purgedIdentities) {
+            this.bus.emit('invalidated_purged', { scope, ...result });
+        }
+        return result;
+    }
+
+    /** 清理超过保留期（默认 30 天）的已失效记忆与孤儿删除消息。 */
+    purgeExpiredInvalidated(now = new Date()) {
+        const days = Number(this.config.invalidatedRetentionDays ?? 30);
+        if (!Number.isFinite(days) || days <= 0) {
+            return { purgedMemories: 0, purgedEvents: 0, purgedIdentities: 0 };
+        }
+        return this.purgeInvalidated({ olderThanDays: days, now });
     }
 
     /** 净收益统计：压缩节省 vs 辅助调用消耗。 */
@@ -659,6 +757,10 @@ export class Service {
     }
 
     async stop() {
+        if (this.retentionTimer) {
+            clearInterval(this.retentionTimer);
+            this.retentionTimer = null;
+        }
         this.tasks.stop();
         try { this.data.adapter.checkpoint(); } catch { /* ignore */ }
         try { this.data.adapter.close(); } catch { /* ignore */ }

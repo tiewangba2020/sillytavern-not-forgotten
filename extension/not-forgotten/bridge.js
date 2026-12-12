@@ -213,6 +213,7 @@ export class BridgeClient {
     memoryAction(id, payload) { return this.request('PATCH', `/api/memories/${encodeURIComponent(id)}`, payload); }
     forgetMemory(id, reason) { return this.request('POST', `/api/memories/${encodeURIComponent(id)}/forget`, { reason }); }
     restoreMemory(id) { return this.request('POST', `/api/memories/${encodeURIComponent(id)}/restore`, {}); }
+    purgeInvalidated(payload = {}) { return this.request('POST', '/api/memories/purge-invalidated', payload); }
     forgetText(payload) { return this.request('POST', '/api/forget-text', payload); }
     purge(payload) { return this.request('POST', '/api/purge', payload); }
     listScopes() { return this.request('GET', '/api/scopes'); }
@@ -254,7 +255,7 @@ export class BridgeClient {
         const handler = (type) => (ev) => {
             try { onEvent({ type, data: JSON.parse(ev.data) }); } catch { /* ignore */ }
         };
-        const types = ['hello', 'plan', 'plan_feedback', 'ingest', 'extract', 'summary', 'invalidation', 'health_fix', 'import', 'settings', 'migrate'];
+        const types = ['hello', 'plan', 'plan_feedback', 'ingest', 'extract', 'summary', 'invalidation', 'invalidated_purged', 'health_fix', 'import', 'settings', 'migrate'];
         for (const type of types) es.addEventListener(type, handler(type));
         es.onerror = (err) => { onError?.(err); };
         return () => es.close();

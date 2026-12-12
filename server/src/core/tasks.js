@@ -96,6 +96,41 @@ export class TaskQueue {
         return true;
     }
 
+    /**
+     * 取消涉及指定 messageIds 的待执行/运行中抽取任务，防止已删或已替换消息被迟到任务抽成记忆。
+     * 若某任务混有其他仍存活的 messageIds，则取消旧任务并把存活部分重新入队。
+     */
+    cancelByMessageIds(scope, messageIds, reason = '来源消息已变更或删除') {
+        const target = new Set((messageIds ?? []).filter(Boolean));
+        if (!target.size) return 0;
+        const candidates = this.data.query('tasks', (t) => (
+            t.type === 'extract'
+            && ['queued', 'running'].includes(t.status)
+            && (!scope || t.scope === scope)
+            && Array.isArray(t.payload?.messageIds)
+            && t.payload.messageIds.some((id) => target.has(id))
+        ));
+        let count = 0;
+        for (const task of candidates) {
+            const remaining = task.payload.messageIds.filter((id) => !target.has(id));
+            if (this.cancel(task.id, reason)) {
+                count += 1;
+                if (remaining.length) {
+                    const freshHead = this.#currentBranchHead(task);
+                    const nextVersion = task.version ? { ...task.version } : {};
+                    if (freshHead !== null) nextVersion.branchHead = freshHead;
+                    this.enqueue({
+                        type: task.type,
+                        scope: task.scope,
+                        payload: { ...task.payload, messageIds: remaining },
+                        version: nextVersion,
+                    });
+                }
+            }
+        }
+        return count;
+    }
+
     /** 启动工作循环（每 tickMs 检查一次队列）。 */
     start({ tickMs = 200 } = {}) {
         if (this.running) return;

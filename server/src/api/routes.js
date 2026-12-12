@@ -137,8 +137,19 @@ export function createRoutes(service) {
                     floorTo: query.floorTo !== undefined && query.floorTo !== '' ? Number(query.floorTo) : undefined,
                     speaker: query.speaker || undefined,
                     includeInvalidated: query.includeInvalidated === '1',
+                    onlyInvalidated: query.onlyInvalidated === '1',
                     limit: Number(query.limit ?? 200),
                     offset: Number(query.offset ?? 0),
+                }),
+            }),
+        },
+        {
+            method: 'POST', path: '/api/memories/purge-invalidated', auth: true,
+            handler: ({ body }) => ({
+                ok: true,
+                ...service.purgeInvalidated({
+                    scope: body?.scope ?? null,
+                    olderThanDays: body?.olderThanDays ?? null,
                 }),
             }),
         },

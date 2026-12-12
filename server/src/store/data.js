@@ -147,6 +147,15 @@ export class Data {
         if (!INDEXED[collection]) return;
         const docId = this.docId(collection, record.id);
         if (this.index.docTerms.has(docId)) this.deindexRecord(collection, record);
+        // 已失效的记忆不再占用内存倒排索引，也不干扰 BM25 词频与召回候选配额
+        if (collection === 'memory_records' && record.invalidated) return;
+        // 删除/控制类事件与空正文事件不入倒排索引
+        if (collection === 'message_events' && (
+            record.kind === 'delete'
+            || record.kind === 'swipe_select'
+            || record.kind === 'branch_fork'
+            || !record.text
+        )) return;
         const terms = this.#termsFor(collection, record);
         if (!terms) return;
         const tf = new Map();
@@ -188,8 +197,14 @@ export class Data {
             docCount: 0,
             builtAt: new Date().toISOString(),
         };
+        // 已删除消息的历史原文事件不重建进内存倒排索引
+        const deletedMessageIds = new Set();
+        for (const identity of this.collections.get('message_identity')?.values() ?? []) {
+            if (identity.deleted && identity.messageId) deletedMessageIds.add(identity.messageId);
+        }
         for (const collection of INDEXED_COLLECTIONS) {
             for (const record of this.collections.get(collection)?.values() ?? []) {
+                if (collection === 'message_events' && deletedMessageIds.has(record.messageId)) continue;
                 this.indexRecord(collection, record);
             }
         }

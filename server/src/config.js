@@ -54,6 +54,8 @@ export const DEFAULTS = Object.freeze({
     allowCloudSync: false,
     allowTelemetry: false,
     diagnosticsRetentionDays: 7,
+    // 已失效记忆在「回收站」中自动保留天数；到期自动物理清理释放内存与磁盘（0 表示不自动清理）
+    invalidatedRetentionDays: 30,
     backupKeep: 5,
     safetyMarginRatio: 0.05,
     compressionTriggerRatio: 0.75,
@@ -170,7 +172,7 @@ export const PERSISTED_SETTING_KEYS = [
     'allowRemoteEmbedding', 'allowJev', 'allowCloudSync', 'allowTelemetry',
     // TypeSafe Jev 门控配置（含 apiKey：settings.json 位于本机 data 目录，本就是凭证存放处）
     'jevEndpoint', 'jevApiKey', 'jevModel', 'jevTimeoutMs', 'jevMinConfidence', 'jevInstructions',
-    'logLevel', 'lanMode', 'diagnosticsRetentionDays', 'backupKeep',
+    'logLevel', 'lanMode', 'diagnosticsRetentionDays', 'invalidatedRetentionDays', 'backupKeep',
     'safetyMarginRatio', 'compressionTriggerRatio', 'taskConcurrency', 'taskMaxAttempts',
 ];
 

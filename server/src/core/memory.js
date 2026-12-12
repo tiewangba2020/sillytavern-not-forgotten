@@ -95,6 +95,8 @@ export class MemoryService {
             floorEnd: Number.isFinite(input.floorEnd) ? input.floorEnd : null,
             speakers: Array.isArray(input.speakers) ? input.speakers.filter(Boolean) : [],
             sourceRevision: input.sourceRevision ?? null,
+            // 逐条来源消息的 revision 映射，用于编辑/划卡时的精确失效判定
+            sourceRevisions: input.sourceRevisions ?? null,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
             validFrom: input.validFrom ?? null,
@@ -106,6 +108,7 @@ export class MemoryService {
             supersededBy: null,
             userLocked: Boolean(input.userLocked),
             userEdited: Boolean(input.userEdited),
+            userRestored: Boolean(input.userRestored),
             sensitivity: input.sensitivity ?? 'normal',
             derivation: input.derivation ?? { method: origin, version: 'unknown' },
             schemaVersion: SCHEMA_VERSION,
@@ -278,6 +281,7 @@ export class MemoryService {
         if (!rec) throw new Error(`记忆不存在：${id}`);
         return this.data.update('memory_records', id, {
             status: rec.userEdited ? 'confirmed' : 'observed',
+            userRestored: true,
             invalidated: false,
             invalidatedReason: null,
             invalidatedAt: null,
@@ -328,7 +332,7 @@ export class MemoryService {
     list(filters = {}) {
         const {
             scope, status, kind, chatId, branchId, sourceMessageId,
-            search, includeInvalidated = false, limit = 500, offset = 0,
+            search, includeInvalidated = false, onlyInvalidated = false, limit = 500, offset = 0,
             sourcePlugin, createdAfter, createdBefore,
             floorFrom, floorTo, speaker,
         } = filters;
@@ -376,13 +380,98 @@ export class MemoryService {
                 return (r.speakers ?? []).some((name) => String(name).toLowerCase().includes(q));
             });
         }
-        if (!includeInvalidated) items = items.filter((r) => !r.invalidated);
+        if (onlyInvalidated) {
+            items = items.filter((r) => Boolean(r.invalidated));
+        } else if (!includeInvalidated) {
+            items = items.filter((r) => !r.invalidated);
+        }
         if (search) {
             const q = String(search).toLowerCase();
             items = items.filter((r) => r.content.toLowerCase().includes(q));
         }
-        items.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+        if (onlyInvalidated) {
+            items.sort((a, b) => {
+                const ta = a.invalidatedAt ?? a.updatedAt ?? a.createdAt ?? '';
+                const tb = b.invalidatedAt ?? b.updatedAt ?? b.createdAt ?? '';
+                return ta < tb ? 1 : -1;
+            });
+        } else {
+            items.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+        }
         return { total: items.length, items: items.slice(offset, offset + limit) };
+    }
+
+    /**
+     * 物理清理已失效记忆（回收站清空 / 到期自动清理），并顺带释放无引用的已删除消息副本。
+     * 不触碰任何有效记忆，也不删除 tombstones（确保“不再记忆”持久生效）。
+     * @param {{ scope?: string|null, olderThanDays?: number|null, now?: Date, identities?: any }} [opts]
+     */
+    purgeInvalidated({ scope = null, olderThanDays = null, now = new Date(), identities = null } = {}) {
+        const useCutoff = olderThanDays !== null && olderThanDays !== undefined;
+        if (useCutoff && Number(olderThanDays) <= 0) {
+            return { purgedMemories: 0, purgedEvents: 0, purgedIdentities: 0 };
+        }
+        const cutoffIso = useCutoff
+            ? new Date(now.getTime() - Number(olderThanDays) * 86_400_000).toISOString()
+            : null;
+
+        const scopeStr = scope ? (typeof scope === 'string' ? scope : scopeKey(scope)) : null;
+        const parsed = scopeStr ? normalizeScope(scopeStr) : null;
+        const scopeChatId = parsed
+            ? (parsed.type === 'chat' ? parsed.id : (parsed.type === 'branch' ? parsed.id.split(':')[0] : null))
+            : null;
+
+        let purgedMemories = 0;
+        let purgedEvents = 0;
+        let purgedIdentities = 0;
+
+        this.data.txn(() => {
+            purgedMemories = this.data.removeWhere('memory_records', (r) => {
+                if (!r.invalidated) return false;
+                if (scopeStr && r.scope !== scopeStr) return false;
+                if (cutoffIso) {
+                    const stamp = r.invalidatedAt ?? r.updatedAt ?? r.createdAt ?? '';
+                    if (!stamp || stamp >= cutoffIso) return false;
+                }
+                return true;
+            });
+
+            // 统计剩余记忆仍在引用的 messageId，避免误删仍被用户恢复/锁定记忆指向的消息身份
+            const referencedMsgIds = new Set();
+            for (const rec of this.data.all('memory_records')) {
+                for (const id of rec.sourceMessageIds ?? []) referencedMsgIds.add(id);
+                for (const id of rec.observedFrom ?? []) referencedMsgIds.add(id);
+            }
+
+            const victimMsgIds = new Set();
+            for (const idRec of this.data.all('message_identity')) {
+                if (!idRec.deleted) continue;
+                if (scopeChatId && idRec.chatId !== scopeChatId) continue;
+                if (referencedMsgIds.has(idRec.messageId)) continue;
+                if (cutoffIso) {
+                    const stamp = idRec.updatedAt ?? idRec.createdAt ?? '';
+                    if (!stamp || stamp >= cutoffIso) continue;
+                }
+                victimMsgIds.add(idRec.messageId);
+            }
+
+            if (victimMsgIds.size) {
+                purgedEvents = this.data.removeWhere('message_events', (e) => victimMsgIds.has(e.messageId));
+                purgedIdentities = this.data.removeWhere('message_identity', (r) => victimMsgIds.has(r.messageId));
+                for (const msgId of victimMsgIds) identities?.forgetCache?.(msgId);
+            }
+        });
+
+        if (purgedMemories || purgedEvents || purgedIdentities) {
+            this.logger?.info?.('memory.invalidated_purged', {
+                scope: scopeStr,
+                olderThanDays: useCutoff ? Number(olderThanDays) : null,
+                purgedMemories,
+                purgedEvents,
+                purgedIdentities,
+            });
+        }
+        return { purgedMemories, purgedEvents, purgedIdentities };
     }
 
     // ---------------- 删除与作用域隔离 ----------------
